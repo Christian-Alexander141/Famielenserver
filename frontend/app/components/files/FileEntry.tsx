@@ -13,6 +13,9 @@ export interface EntryHandlers {
   onDownload: (item: FileItem) => void;
   onRename: (item: FileItem) => void;
   onMove: (item: FileItem) => void;
+  onCopy: (item: FileItem) => void;
+  onUnzip: (item: FileItem) => void;
+  onShare: (item: FileItem) => void;
   onDelete: (item: FileItem) => void;
   onDragStart: (event: React.DragEvent, item: FileItem) => void;
   onDragEnd: () => void;
@@ -28,11 +31,12 @@ interface FileEntryProps extends EntryHandlers {
   dragging: boolean;
   dropTarget: boolean;
   thumbnails: boolean;
+  videoThumbnails: boolean;
 }
 
-function Thumbnail({ item, enabled, size }: { item: FileItem; enabled: boolean; size: "md" | "lg" }) {
+function Thumbnail({ item, enabled, videoEnabled, size }: { item: FileItem; enabled: boolean; videoEnabled: boolean; size: "md" | "lg" }) {
   const [failed, setFailed] = useState(false);
-  if (!enabled || failed || !hasThumbnail(item)) {
+  if (!enabled || failed || !hasThumbnail(item, videoEnabled)) {
     return <FileIcon kind={fileKind(item)} size={size} />;
   }
   return (
@@ -48,16 +52,22 @@ function Thumbnail({ item, enabled, size }: { item: FileItem; enabled: boolean; 
 }
 
 function actionsFor(item: FileItem, h: EntryHandlers): MenuItem[] {
-  return [
+  const actions: MenuItem[] = [
     {
       label: item.type === "directory" ? "Als ZIP herunterladen" : "Herunterladen",
       icon: "download",
       onSelect: () => h.onDownload(item),
     },
     { label: "Umbenennen", icon: "pencil", onSelect: () => h.onRename(item) },
-    { label: "Verschieben", icon: "folder-input", onSelect: () => h.onMove(item) },
-    { label: "In den Papierkorb", icon: "trash", onSelect: () => h.onDelete(item), danger: true },
+    { label: "Verschieben …", icon: "folder-input", onSelect: () => h.onMove(item) },
+    { label: "Kopieren nach …", icon: "copy", onSelect: () => h.onCopy(item) },
+    { label: "Link teilen …", icon: "link", onSelect: () => h.onShare(item) },
   ];
+  if (item.type === "file" && item.extension === "zip") {
+    actions.push({ label: "Entpacken …", icon: "archive", onSelect: () => h.onUnzip(item) });
+  }
+  actions.push({ label: "In den Papierkorb", icon: "trash", onSelect: () => h.onDelete(item), danger: true });
+  return actions;
 }
 
 /** Am PC: Symbol-Schaltflächen in der Zeile, sichtbar beim Überfahren oder bei Auswahl. */
@@ -80,7 +90,7 @@ function InlineActions({ actions, name }: { actions: MenuItem[]; name: string })
   );
 }
 
-export default function FileEntry({ item, view, selected, dragging, dropTarget, thumbnails, ...handlers }: FileEntryProps) {
+export default function FileEntry({ item, view, selected, dragging, dropTarget, thumbnails, videoThumbnails, ...handlers }: FileEntryProps) {
   const isDir = item.type === "directory";
   const actions = actionsFor(item, handlers);
   const menuLabel = `Aktionen für ${item.name}`;
@@ -122,7 +132,7 @@ export default function FileEntry({ item, view, selected, dragging, dropTarget, 
           className="relative grid aspect-square w-full place-items-center overflow-hidden rounded-xl bg-surface-2"
           title={item.name}
         >
-          <Thumbnail item={item} enabled={thumbnails} size="lg" />
+          <Thumbnail item={item} enabled={thumbnails} videoEnabled={videoThumbnails} size="lg" />
         </button>
         <label className="reveal-check absolute left-3 top-3 grid size-8 place-items-center rounded-lg bg-surface/90 shadow-[var(--shadow-sm)] backdrop-blur">
           {checkbox}
@@ -159,7 +169,7 @@ export default function FileEntry({ item, view, selected, dragging, dropTarget, 
         onClick={() => handlers.onOpen(item)}
         className="flex min-w-0 flex-1 items-center gap-3 rounded-lg py-2 pr-2 text-left"
       >
-        <Thumbnail item={item} enabled={thumbnails} size="md" />
+        <Thumbnail item={item} enabled={thumbnails} videoEnabled={videoThumbnails} size="md" />
         <span className="min-w-0">
           <span className="block truncate text-sm font-medium">{item.name}</span>
           <span className={`block truncate text-xs ${dropTarget ? "text-accent-text" : "text-subtle"}`}>{meta}</span>

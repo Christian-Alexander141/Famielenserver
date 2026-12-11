@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import Dialog, { BusyLabel, DialogActions } from "../ui/Dialog";
 import Icon from "../ui/Icon";
 import { ErrorText } from "../ui/feedback";
-import { apiGet, errorMessage } from "../../lib/api";
+import { apiGet, apiPost, errorMessage } from "../../lib/api";
 import { isSameOrInside, nameProblem, parentPath, type FileItem, type Listing } from "../../lib/files";
 
 // ------------------------------------------------------------ Name eingeben
@@ -85,16 +85,20 @@ export function NameDialog({ title, initial = "", confirmLabel, selectStem, onSu
 interface MoveDialogProps {
   paths: string[];
   startPath: string;
+  /** "move" verschiebt, "copy" legt eine Kopie an (Original bleibt erhalten) */
+  mode?: "move" | "copy";
   onMove: (destination: string) => Promise<void>;
   onClose: () => void;
 }
 
-/** Zielordner per Klick auswählen statt Pfade einzutippen. */
-export function MoveDialog({ paths, startPath, onMove, onClose }: MoveDialogProps) {
+/** Zielordner per Klick auswählen statt Pfade einzutippen – optional mit „Neuer Ordner“. */
+export function MoveDialog({ paths, startPath, mode = "move", onMove, onClose }: MoveDialogProps) {
   const [browse, setBrowse] = useState(startPath);
   const [listing, setListing] = useState<{ path: string; folders: FileItem[]; error?: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [newFolder, setNewFolder] = useState("");
+  const [browseToken, setBrowseToken] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -108,11 +112,11 @@ export function MoveDialog({ paths, startPath, onMove, onClose }: MoveDialogProp
     return () => {
       cancelled = true;
     };
-  }, [browse]);
+  }, [browse, browseToken]);
 
   const loading = !listing || listing.path !== browse;
   const blocked = (folder: string) => paths.some((p) => isSameOrInside(folder, p));
-  const alreadyHere = paths.every((p) => parentPath(p) === browse);
+  const alreadyHere = mode === "move" && paths.every((p) => parentPath(p) === browse);
   const label = paths.length === 1 ? `„${paths[0].split("/").pop()}“` : `${paths.length} Elemente`;
 
   const move = async () => {
@@ -126,8 +130,27 @@ export function MoveDialog({ paths, startPath, onMove, onClose }: MoveDialogProp
     }
   };
 
+  const verb = mode === "copy" ? "kopieren" : "verschieben";
+
+  const createFolder = async () => {
+    const name = newFolder.trim();
+    const problem = nameProblem(name);
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    try {
+      await apiPost("/api/mkdir", { parent: browse, name });
+      setNewFolder("");
+      setError(null);
+      setBrowseToken((t) => t + 1);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
   return (
-    <Dialog title={`${label} verschieben`} onClose={onClose}>
+    <Dialog title={`${label} ${verb}`} onClose={onClose}>
       <p className="mb-1.5 text-xs font-medium uppercase tracking-wide text-subtle">Zielordner</p>
       <p className="mb-3 flex min-w-0 items-center gap-2 rounded-xl bg-surface-2 px-3 py-2 text-sm font-medium">
         <Icon name={browse ? "folder" : "house"} className="text-muted" />
@@ -169,13 +192,33 @@ export function MoveDialog({ paths, startPath, onMove, onClose }: MoveDialogProp
           ))
         )}
       </div>
+      <div className="mt-2 flex gap-2">
+        <input
+          type="text"
+          value={newFolder}
+          onChange={(e) => setNewFolder(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void createFolder();
+            }
+          }}
+          placeholder="Neuen Ordner hier anlegen …"
+          className="input h-9 flex-1 text-sm"
+          aria-label="Neuen Ordner anlegen"
+        />
+        <button type="button" onClick={() => void createFolder()} className="btn btn-secondary btn-sm" disabled={!newFolder.trim()}>
+          <Icon name="folder-plus" />
+          Anlegen
+        </button>
+      </div>
       {error && <ErrorText className="mt-3">{error}</ErrorText>}
       <DialogActions>
         <button type="button" onClick={onClose} className="btn btn-secondary">
           Abbrechen
         </button>
         <button type="button" onClick={move} className="btn btn-primary" disabled={busy || loading || alreadyHere || blocked(browse)}>
-          <BusyLabel busy={busy} label="Hierher verschieben" />
+          <BusyLabel busy={busy} label={mode === "copy" ? "Hierher kopieren" : "Hierher verschieben"} />
         </button>
       </DialogActions>
     </Dialog>

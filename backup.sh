@@ -34,6 +34,11 @@ mkdir -p "$LOG_DIR"
 exec > >(tee -a "$LOG_DIR/backup.log") 2>&1
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') ==="
 
+# Gegen parallele Läufe sperren (z. B. cron + manueller Start gleichzeitig)
+command -v flock >/dev/null || { echo "❌ flock fehlt: sudo apt install util-linux" >&2; exit 1; }
+exec 9>"$LOG_DIR/backup.lock"
+flock -n 9 || { echo "ℹ️  Es läuft bereits eine Sicherung – Abbruch."; exit 0; }
+
 # Datenordner wie der Server bestimmen: Umgebung → .env → Standard
 SOURCE="${FAMILIENSERVER_DATA_DIR:-}"
 if [ -z "$SOURCE" ] && [ -f .env ]; then

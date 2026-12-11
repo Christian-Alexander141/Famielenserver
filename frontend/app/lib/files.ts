@@ -16,7 +16,9 @@ export interface Listing {
 
 export interface SessionInfo {
   authenticated: boolean;
+  login_at: number | null;
   thumbnails: boolean;
+  video_thumbnails: boolean;
   max_upload_bytes: number;
   trash_days: number;
 }
@@ -66,9 +68,18 @@ export function canPreview(item: FileItem): boolean {
 }
 
 const THUMBNAIL_EXTENSIONS = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp"]);
+const VIDEO_THUMB_EXTENSIONS = new Set(["mp4", "mov", "m4v", "webm", "mkv", "avi"]);
+const HEIC_EXTENSIONS = new Set(["heic", "heif"]);
 
-export function hasThumbnail(item: FileItem): boolean {
-  return item.type === "file" && THUMBNAIL_EXTENSIONS.has(item.extension);
+export function hasThumbnail(item: FileItem, videoThumbnails = false): boolean {
+  if (item.type !== "file") return false;
+  if (THUMBNAIL_EXTENSIONS.has(item.extension)) return true;
+  return videoThumbnails && VIDEO_THUMB_EXTENSIONS.has(item.extension);
+}
+
+/** iPhone-Fotos im HEIC-Format: ohne Zusatzsoftware serverseitig keine Vorschau möglich. */
+export function isHeic(item: Pick<FileItem, "type" | "extension">): boolean {
+  return item.type === "file" && HEIC_EXTENSIONS.has(item.extension);
 }
 
 export function formatSize(bytes: number): string {

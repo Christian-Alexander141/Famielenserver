@@ -8,9 +8,12 @@ Dateiendung, alle übrigen Wörter müssen im Pfad vorkommen.
 from __future__ import annotations
 
 import re
+import time
 from collections import Counter
 
 from .storage import Storage, normalize
+
+YEAR_RE = re.compile(r"(?:19|20)\d{2}")
 
 CATEGORIES: dict[str, set[str]] = {
     "pdf": {"pdf"},
@@ -56,15 +59,18 @@ def search(storage: Storage, query: str) -> dict:
     tokens = tokenize(query or "")
     extensions: set[str] = set()
     terms: list[str] = []
+    years: set[int] = set()
     for token in tokens:
-        if token in KEYWORDS:
+        if YEAR_RE.fullmatch(token):
+            years.add(int(token))  # Jahreszahl = Datumssuche über das Änderungsdatum
+        elif token in KEYWORDS:
             extensions |= CATEGORIES[KEYWORDS[token]]
         elif token in ALL_EXTENSIONS:
             extensions.add(token)
         elif token not in STOPWORDS:
             terms.append(token)
 
-    if not terms and not extensions:
+    if not terms and not extensions and not years:
         return {
             "query": query,
             "results": [],
@@ -81,6 +87,8 @@ def search(storage: Storage, query: str) -> dict:
         if ext:
             ext_counter[ext] += 1
         if extensions and (is_dir or ext not in extensions):
+            continue
+        if years and time.localtime(path.stat().st_mtime).tm_year not in years:
             continue
         rel = normalize(storage.rel(path)).casefold()
         if not all(t in rel for t in terms):

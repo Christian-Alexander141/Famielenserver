@@ -5,8 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from .platform_info import detect
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = REPO_ROOT / "data"
@@ -35,10 +37,21 @@ def _bool(name: str, default: bool = False) -> bool:
     return value in ("1", "true", "yes", "ja", "on")
 
 
+def _tri(name: str, default: str = "auto") -> str:
+    """auto/1/0 – z. B. für Video-Vorschaubilder."""
+    value = os.environ.get(name, "").strip().lower()
+    if value in ("1", "true", "yes", "ja", "on"):
+        return "1"
+    if value in ("0", "false", "no", "nein", "off"):
+        return "0"
+    return default
+
+
 @dataclass
 class Settings:
     data_dir: Path = DEFAULT_DATA_DIR
     password: str = ""
+    password_hash: str = ""
     secret_key: str = ""
     max_upload_mb: int = 4096
     trash_days: int = 30
@@ -46,12 +59,22 @@ class Settings:
     secure_cookies: bool = False
     trust_proxy: int = 0
     log_dir: Path | None = DEFAULT_LOG_DIR  # None = nur Konsole
+    # Plattformabhängige Voreinstellungen (werden in from_env anhand der erkannten
+    # Plattform vorbelegt, lassen sich aber per .env überschreiben):
+    workers: int = 2
+    threads: int = 4
+    video_thumbnails: str = "auto"  # "auto" | "1" | "0"
+    chunk_size_mb: int = 8
+    platform: dict = field(default_factory=dict)
 
     @classmethod
     def from_env(cls, overrides: dict | None = None) -> "Settings":
+        plat = detect()
+        low = plat["low_resource"]
         settings = cls(
             data_dir=Path(os.environ.get("FAMILIENSERVER_DATA_DIR") or DEFAULT_DATA_DIR).expanduser(),
             password=os.environ.get("FAMILIENSERVER_PASSWORD", ""),
+            password_hash=os.environ.get("FAMILIENSERVER_PASSWORD_HASH", ""),
             secret_key=os.environ.get("FAMILIENSERVER_SECRET_KEY", ""),
             max_upload_mb=_int("FAMILIENSERVER_MAX_UPLOAD_MB", 4096),
             trash_days=_int("FAMILIENSERVER_TRASH_DAYS", 30),
@@ -59,9 +82,22 @@ class Settings:
             secure_cookies=_bool("FAMILIENSERVER_SECURE_COOKIES"),
             trust_proxy=_int("FAMILIENSERVER_TRUST_PROXY", 0),
             log_dir=Path(os.environ.get("FAMILIENSERVER_LOG_DIR") or DEFAULT_LOG_DIR).expanduser(),
+            # Pi 3B (1 GB RAM): 1 Worker × 8 Threads. x86/Notebook: 2 Worker × 4 Threads.
+            workers=_int("FAMILIENSERVER_WORKERS", 1 if low else 2),
+            threads=_int("FAMILIENSERVER_THREADS", 8 if low else 4),
+            video_thumbnails=_tri("FAMILIENSERVER_VIDEO_THUMBNAILS", "auto"),
+            # Auf SD-Karten des Pi kleinere Chunks, auf x86 größere.
+            chunk_size_mb=_int("FAMILIENSERVER_CHUNK_MB", 4 if low else 8),
+            platform=plat,
         )
         for key, value in (overrides or {}).items():
             setattr(settings, key, value)
+        # Plausibilitätsgrenzen
+        settings.workers = max(1, min(8, settings.workers))
+        settings.threads = max(1, min(32, settings.threads))
+        settings.chunk_size_mb = max(1, min(64, settings.chunk_size_mb))
+        if settings.video_thumbnails not in ("auto", "1", "0"):
+            settings.video_thumbnails = "auto"
         return settings
 
 

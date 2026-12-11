@@ -4,13 +4,14 @@ nie als URL-Pfad – so gibt es keine Probleme mit Sonderzeichen oder Normalisie
 from __future__ import annotations
 
 import mimetypes
+import re
 import shutil
 from urllib.parse import quote
 
-from flask import Blueprint, Response, current_app, jsonify, request, send_file
+from flask import Blueprint, Response, current_app, jsonify, request, send_file, session
 
 from . import auth, search as search_module, system, thumbnails
-from .storage import Storage, StorageError, normalize
+from .storage import DISK_RESERVE, MAX_DUP_CHECK_BYTES, NotFoundError, Storage, StorageError, normalize
 from .zipstream import stream_zip
 
 bp = Blueprint("api", __name__, url_prefix="/api")
@@ -20,12 +21,11 @@ bp = Blueprint("api", __name__, url_prefix="/api")
 # Kontext des Familienservers ausführen können.
 INLINE_TYPES = {
     "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp",
-    "video/mp4", "video/webm", "video/quicktime", "video/ogg",
-    "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/x-wav", "audio/flac", "audio/aac",
+    "video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-m4v",
+    "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/ogg", "audio/wav", "audio/x-wav", "audio/flac", "audio/aac",
     "application/pdf", "text/plain",
 }
 TEXT_EXTENSIONS = {"txt", "md", "csv", "log", "json", "xml", "yml", "yaml", "ini", "conf"}
-DISK_RESERVE = 200 * 1024 * 1024  # so viel Platz bleibt immer frei
 MAX_ZIP_ITEMS = 1000
 
 
@@ -84,7 +84,9 @@ def health():
 def session_info():
     return jsonify({
         "authenticated": auth.is_authenticated(),
+        "login_at": session.get("login_at"),
         "thumbnails": thumbnails.AVAILABLE,
+        "video_thumbnails": thumbnails.VIDEO_AVAILABLE,
         "max_upload_bytes": current_app.config["MAX_CONTENT_LENGTH"],
         "trash_days": _ctx().settings.trash_days,
     })
@@ -136,8 +138,82 @@ def upload():
         return _error(507, "Nicht genug Speicherplatz auf dem Server")
     target_dir = request.args.get("dir", "")
     name = request.args.get("name", "")
+    # Duplikat-Erkennung: Der Client schickt den SHA-256-Hash mit (nur bei kleineren Dateien).
+    # Gibt es die Datei schon, wird der Upload nicht gespeichert, sondern als Duplikat gemeldet.
+    hash_hex = request.args.get("hash", "")
+    if hash_hex and request.content_length <= MAX_DUP_CHECK_BYTES:
+        duplicate = storage.find_duplicate(target_dir, request.content_length, hash_hex)
+        if duplicate:
+            request.stream.read()  # Body verwerfen, Verbindung sauber schließen
+            return jsonify({
+                "path": duplicate,
+                "name": duplicate.rsplit("/", 1)[-1],
+                "renamed": False,
+                "duplicate": True,
+            }), 200
     rel, renamed = storage.save_upload(target_dir, name, request.stream)
-    return jsonify({"path": rel, "name": rel.rsplit("/", 1)[-1], "renamed": renamed}), 201
+    return jsonify({"path": rel, "name": rel.rsplit("/", 1)[-1], "renamed": renamed, "duplicate": False}), 201
+
+
+# Chunked Upload für große Dateien: Session anlegen, Chunks einzeln senden,
+# am Ende zusammensetzen. So übersteht ein WLAN-Abbruch einzelne Chunks,
+# und der Client kann nach einem Fehler beim letzten Chunk wieder ansetzen.
+
+_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@bp.post("/upload/session")
+def upload_session_create():
+    data = _body()
+    storage = _storage()
+    size = data.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0 or size > current_app.config["MAX_CONTENT_LENGTH"]:
+        limit_mb = current_app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
+        raise StorageError(f"Ungültige Dateigröße (1 Byte bis {limit_mb} MB)")
+    hash_hex = data.get("hash") or ""
+    if hash_hex and not _HASH_RE.match(hash_hex):
+        raise StorageError("Ungültiger Hash (SHA-256 erwartet)")
+    chunk_bytes = _ctx().settings.chunk_size_mb * 1024 * 1024
+    info = storage.create_upload_session(
+        _field(data, "dir", required=False), _field(data, "name"), size, hash_hex or None, chunk_size=chunk_bytes
+    )
+    return jsonify(info), 201
+
+
+@bp.post("/upload/chunk")
+def upload_chunk():
+    storage = _storage()
+    sid = request.args.get("session", "")
+    index_raw = request.args.get("index", "")
+    if not index_raw.isdigit():
+        raise StorageError("Ungültiger Chunk-Index")
+    if request.content_length is None:
+        return _error(411, "Dateigröße fehlt (Content-Length)")
+    chunk_limit = _ctx().settings.chunk_size_mb * 1024 * 1024
+    if request.content_length > chunk_limit + 64 * 1024:
+        return _error(413, f"Chunk ist zu groß (maximal {_ctx().settings.chunk_size_mb} MB)")
+    free = shutil.disk_usage(storage.root).free
+    if request.content_length > free - DISK_RESERVE:
+        return _error(507, "Nicht genug Speicherplatz auf dem Server")
+    return jsonify(storage.save_chunk(sid, int(index_raw), request.stream))
+
+
+@bp.post("/upload/complete")
+def upload_complete():
+    rel, renamed, duplicate = _storage().complete_upload(_field(_body(), "session"))
+    status = 200 if duplicate else 201
+    return jsonify({
+        "path": rel,
+        "name": rel.rsplit("/", 1)[-1],
+        "renamed": renamed,
+        "duplicate": duplicate,
+    }), status
+
+
+@bp.post("/upload/abort")
+def upload_abort():
+    _storage().abort_upload(_field(_body(), "session"))
+    return jsonify({"ok": True})
 
 
 @bp.get("/download")
@@ -235,6 +311,33 @@ def move():
     return jsonify({"path": rel})
 
 
+@bp.post("/copy")
+def copy():
+    """Kopie einer Datei/eines Ordners – das Original bleibt erhalten."""
+    data = _body()
+    rel = _storage().copy(_field(data, "path"), _field(data, "destination", required=False))
+    return jsonify({"path": rel})
+
+
+@bp.post("/unzip")
+def unzip():
+    """ZIP-Archiv entpacken (Zip-Slip wird serverseitig blockiert)."""
+    data = _body()
+    count, dest = _storage().unzip(_field(data, "path"), _field(data, "destination", required=False))
+    return jsonify({"extracted": count, "destination": dest})
+
+
+@bp.post("/write")
+def write_text():
+    """Textdatei überschreiben – die alte Version landet im Papierkorb."""
+    data = _body()
+    content = data.get("content", "")
+    if not isinstance(content, str):
+        raise StorageError("Feld „content“ fehlt oder ist ungültig")
+    rel, size = _storage().write_text(_field(data, "path"), content)
+    return jsonify({"path": rel, "size": size})
+
+
 @bp.post("/delete")
 def delete():
     """Löschen verschiebt in den Papierkorb."""
@@ -248,7 +351,12 @@ def delete():
 @bp.get("/trash")
 def trash_list():
     storage = _storage()
-    return jsonify({"items": [e.to_dict() for e in storage.list_trash()], "retention_days": storage.trash_days})
+    entries = storage.list_trash()
+    return jsonify({
+        "items": [e.to_dict() for e in entries],
+        "retention_days": storage.trash_days,
+        "total_size": sum(e.size for e in entries),
+    })
 
 
 @bp.post("/trash/restore")
@@ -266,6 +374,58 @@ def trash_delete():
 @bp.post("/trash/empty")
 def trash_empty():
     return jsonify({"deleted": _storage().empty_trash()})
+
+
+# ------------------------------------------------------------- Freigaben
+
+MAX_SHARE_DAYS = 365
+
+
+@bp.post("/share")
+def share_create():
+    """Freigabe-Link für eine Datei oder einen Ordner anlegen. ``days`` = Laufzeit
+    (0 = unbegrenzt). Der Link ist unter /s/<token> ohne Anmeldung erreichbar."""
+    import secrets
+    import time
+
+    data = _body()
+    storage = _storage()
+    rel = _field(data, "path")
+    path = storage.resolve(rel)  # prüft Existenz und Pfad
+    days = data.get("days", 30)
+    if not isinstance(days, int) or days < 0 or days > MAX_SHARE_DAYS:
+        raise StorageError(f"„days“ muss eine Zahl zwischen 0 und {MAX_SHARE_DAYS} sein")
+    token = secrets.token_urlsafe(16)
+    shares = storage.load_shares()
+    shares[token] = {
+        "path": storage.rel(path),
+        "name": normalize(path.name) if path != storage.root else "Familienserver",
+        "created": time.time(),
+        "expires": time.time() + days * 86400 if days else 0,
+    }
+    storage.save_shares(shares)
+    return jsonify({"token": token, "url": f"/s/{token}", "name": shares[token]["name"], "expires": shares[token]["expires"]}), 201
+
+
+@bp.get("/shares")
+def shares_list():
+    storage = _storage()
+    shares = storage.load_shares()
+    return jsonify({"items": [
+        {"token": t, "url": f"/s/{t}", **entry} for t, entry in sorted(shares.items(), key=lambda kv: kv[1]["created"], reverse=True)
+    ]})
+
+
+@bp.post("/share/delete")
+def share_delete():
+    storage = _storage()
+    token = _field(_body(), "token")
+    shares = storage.load_shares()
+    if token not in shares:
+        raise NotFoundError("Freigabe nicht gefunden")
+    del shares[token]
+    storage.save_shares(shares)
+    return jsonify({"ok": True})
 
 
 # ---------------------------------------------------------- Suche & System

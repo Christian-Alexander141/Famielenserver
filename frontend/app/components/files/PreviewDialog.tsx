@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Dialog from "../ui/Dialog";
+import Dialog, { BusyLabel } from "../ui/Dialog";
 import Icon from "../ui/Icon";
 import { ErrorText, Loading } from "../ui/feedback";
-import { downloadUrl, errorMessage, startDownload } from "../../lib/api";
+import { useToast } from "../ui/Toast";
+import { apiPost, downloadUrl, errorMessage, startDownload } from "../../lib/api";
 import { fileKind, formatDate, formatSize, type FileItem } from "../../lib/files";
 
 interface PreviewDialogProps {
@@ -12,12 +13,18 @@ interface PreviewDialogProps {
   index: number;
   onIndexChange: (index: number) => void;
   onClose: () => void;
+  onChanged?: () => void;
 }
 
 const MAX_TEXT_PREVIEW = 200_000;
 
-function TextPreview({ item }: { item: FileItem }) {
+function TextPreview({ item, onChanged }: { item: FileItem; onChanged?: () => void }) {
+  const notify = useToast();
   const [state, setState] = useState<{ path: string; text?: string; error?: string } | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -34,18 +41,67 @@ function TextPreview({ item }: { item: FileItem }) {
     };
   }, [item.path]);
 
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await apiPost("/api/write", { path: item.path, content: draft });
+      setState({ path: item.path, text: draft });
+      setEditing(false);
+      notify("success", "Gespeichert – die alte Version liegt im Papierkorb.");
+      onChanged?.();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!state || state.path !== item.path) return <Loading>Lade …</Loading>;
   if (state.error) return <ErrorText>{state.error}</ErrorText>;
   const text = state.text ?? "";
+
+  if (editing) {
+    return (
+      <div>
+        <textarea value={draft} onChange={(e) => setDraft(e.target.value)} className="textarea max-h-[60vh]" aria-label="Text bearbeiten" autoFocus />
+        {error && <ErrorText className="mt-2">{error}</ErrorText>}
+        <div className="mt-3 flex justify-end gap-2">
+          <button type="button" onClick={() => setEditing(false)} className="btn btn-secondary btn-sm" disabled={busy}>
+            Abbrechen
+          </button>
+          <button type="button" onClick={save} className="btn btn-primary btn-sm" disabled={busy}>
+            <BusyLabel busy={busy} label="Speichern" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <pre className="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded-xl border border-line bg-surface-2 p-4 font-mono text-[13px] leading-relaxed">
+    <div>
+      <pre className="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded-xl border border-line bg-surface-2 p-4 font-mono text-[13px] leading-relaxed">
       {text.length > MAX_TEXT_PREVIEW ? `${text.slice(0, MAX_TEXT_PREVIEW)}\n\n… (gekürzt)` : text}
-    </pre>
+      </pre>
+      <div className="mt-3 flex justify-end">
+        <button
+          type="button"
+          onClick={() => {
+            setDraft(text);
+            setEditing(true);
+          }}
+          className="btn btn-secondary btn-sm"
+        >
+          <Icon name="pencil" />
+          Bearbeiten
+        </button>
+      </div>
+    </div>
   );
 }
 
 /** Vorschau für Bilder, Videos, Musik, PDFs und Textdateien – mit Blättern (← →). */
-export default function PreviewDialog({ items, index, onIndexChange, onClose }: PreviewDialogProps) {
+export default function PreviewDialog({ items, index, onIndexChange, onClose, onChanged }: PreviewDialogProps) {
   const item = items[index];
   const hasPrev = index > 0;
   const hasNext = index < items.length - 1;
@@ -78,7 +134,7 @@ export default function PreviewDialog({ items, index, onIndexChange, onClose }: 
         {kind === "pdf" && <iframe key={item.path} src={src} title={item.name} className="h-[70vh] w-full rounded-lg bg-white" />}
         {kind === "text" && (
           <div className="w-full">
-            <TextPreview item={item} />
+            <TextPreview key={item.path} item={item} onChanged={onChanged} />
           </div>
         )}
       </div>
