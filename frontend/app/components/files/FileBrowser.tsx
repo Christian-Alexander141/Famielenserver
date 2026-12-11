@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Breadcrumbs from "./Breadcrumbs";
 import FileEntry, { type EntryHandlers } from "./FileEntry";
 import PreviewDialog from "./PreviewDialog";
 import { MoveDialog, NameDialog } from "./dialogs";
+import ShareDialog from "./ShareDialog";
 import ConfirmDialog from "../ui/ConfirmDialog";
 import Icon from "../ui/Icon";
 import { useToast } from "../ui/Toast";
@@ -15,8 +16,10 @@ import {
   canPreview,
   draggedPaths,
   isExternalFileDrag,
+  isHeic,
   isInternalDrag,
   isSameOrInside,
+  parentPath,
   type FileItem,
 } from "../../lib/files";
 
@@ -27,11 +30,18 @@ export interface SortState {
 }
 export type ViewMode = "list" | "grid";
 
+/** Erst ab dieser Anzahl gerenderter Einträge wird „weitere anzeigen“ angeboten –
+ *  sehr große Ordner sollen den Browser nicht ausbremsen. */
+const RENDER_LIMIT = 300;
+
 type DialogState =
   | { type: "mkdir" }
   | { type: "rename"; item: FileItem }
   | { type: "move"; paths: string[] }
+  | { type: "copy"; paths: string[] }
   | { type: "delete"; paths: string[] }
+  | { type: "unzip"; item: FileItem }
+  | { type: "share"; item: FileItem }
   | { type: "preview"; index: number }
   | null;
 
@@ -40,6 +50,7 @@ interface FileBrowserProps {
   items: FileItem[] | null;
   error: string | null;
   thumbnails: boolean;
+  videoThumbnails: boolean;
   trashDays: number;
   view: ViewMode;
   onViewChange: (view: ViewMode) => void;
@@ -75,7 +86,7 @@ const SORT_OPTIONS: { value: string; label: string }[] = [
 ];
 
 export default function FileBrowser(props: FileBrowserProps) {
-  const { path, items, error, thumbnails, trashDays, view, sort, onNavigate, onChanged, onExternalDrop } = props;
+  const { path, items, error, thumbnails, videoThumbnails, trashDays, view, sort, onNavigate, onChanged, onExternalDrop } = props;
   const notify = useToast();
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -83,6 +94,7 @@ export default function FileBrowser(props: FileBrowserProps) {
   const [dragging, setDragging] = useState<string[] | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [zoneActive, setZoneActive] = useState(false);
+  const [renderLimit, setRenderLimit] = useState(RENDER_LIMIT);
 
   const visible = useMemo(() => {
     const needle = filter.trim().toLocaleLowerCase("de");
@@ -101,6 +113,24 @@ export default function FileBrowser(props: FileBrowserProps) {
   const previewItems = useMemo(() => visible.filter(canPreview), [visible]);
   const selectedPaths = visible.filter((i) => selected.has(i.path)).map((i) => i.path);
   const clearSelection = () => setSelected(new Set());
+
+  // Tastatur: Entf = in den Papierkorb, Strg/Cmd+A = alles auswählen
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedPaths.length > 0) {
+        event.preventDefault();
+        setDialog({ type: "delete", paths: selectedPaths });
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a" && visible.length > 0) {
+        event.preventDefault();
+        setSelected(new Set(visible.map((i) => i.path)));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedPaths, visible]);
 
   const finish = useCallback(
     (errors: string[], success: string) => {
@@ -122,6 +152,16 @@ export default function FileBrowser(props: FileBrowserProps) {
     [finish],
   );
 
+  const copyPaths = useCallback(
+    async (paths: string[], destination: string) => {
+      const errors = await forEachPath(paths, (p) => apiPost("/api/copy", { path: p, destination }));
+      const target = destination ? `„${destination.split("/").pop()}“` : "den Hauptordner";
+      finish(errors, paths.length === 1 ? `Nach ${target} kopiert` : `${paths.length} Elemente nach ${target} kopiert`);
+      if (errors.length === paths.length) throw new Error(errors[0]);
+    },
+    [finish],
+  );
+
   const deletePaths = async (paths: string[]) => {
     const errors = await forEachPath(paths, (p) => apiPost("/api/delete", { path: p }));
     finish(errors, paths.length === 1 ? "In den Papierkorb verschoben" : `${paths.length} Elemente in den Papierkorb verschoben`);
@@ -137,7 +177,10 @@ export default function FileBrowser(props: FileBrowserProps) {
     onOpen: (item) => {
       if (item.type === "directory") onNavigate(item.path);
       else if (canPreview(item)) setDialog({ type: "preview", index: previewItems.indexOf(item) });
-      else startDownload(downloadUrl(item.path));
+      else if (isHeic(item)) {
+        notify("info", "HEIC (iPhone) kann nicht in der Vorschau angezeigt werden – die Datei wird heruntergeladen.");
+        startDownload(downloadUrl(item.path));
+      } else startDownload(downloadUrl(item.path));
     },
     onToggle: (item) =>
       setSelected((current) => {
@@ -149,6 +192,9 @@ export default function FileBrowser(props: FileBrowserProps) {
     onDownload: (item) => startDownload(item.type === "directory" ? zipUrl([item.path]) : downloadUrl(item.path)),
     onRename: (item) => setDialog({ type: "rename", item }),
     onMove: (item) => setDialog({ type: "move", paths: [item.path] }),
+    onCopy: (item) => setDialog({ type: "copy", paths: [item.path] }),
+    onUnzip: (item) => setDialog({ type: "unzip", item }),
+    onShare: (item) => setDialog({ type: "share", item }),
     onDelete: (item) => setDialog({ type: "delete", paths: [item.path] }),
     onDragStart: (event, item) => {
       const paths = selected.has(item.path) ? selectedPaths : [item.path];
@@ -243,24 +289,64 @@ export default function FileBrowser(props: FileBrowserProps) {
         </EmptyState>
       );
   } else {
-    content = (
-      <ul
-        data-selecting={selecting}
-        className={view === "grid" ? "grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 sm:p-4 md:grid-cols-4" : "flex flex-col gap-0.5 p-1.5 sm:p-2"}
+    const rendered = visible.slice(0, renderLimit);
+    const sortButton = (key: SortKey, label: string, className: string) => (
+      <button
+        type="button"
+        onClick={() =>
+          props.onSortChange(
+            sort.key === key
+              ? { key, descending: !sort.descending }
+              : { key, descending: key === "name" ? false : true },
+          )
+        }
+        className={`flex items-center gap-1 hover:text-fg ${className}`}
+        aria-label={`Nach ${label} sortieren`}
       >
-        {visible.map((item) => (
-          <FileEntry
-            key={item.path}
-            item={item}
-            view={view}
-            selected={selected.has(item.path)}
-            dragging={!!dragging?.includes(item.path)}
-            dropTarget={dropTarget === item.path}
-            thumbnails={thumbnails}
-            {...handlers}
-          />
-        ))}
-      </ul>
+        {label}
+        <Icon
+          name="arrow-up-down"
+          className={`size-3.5 ${sort.key === key ? "text-accent-text" : "opacity-0"}`}
+        />
+      </button>
+    );
+    content = (
+      <>
+        {view === "list" && (
+          <div className="hidden items-center gap-3 border-b border-line px-4 pb-1.5 text-xs font-medium text-subtle sm:flex sm:px-[1.375rem]">
+            <span className="w-11 shrink-0" />
+            {sortButton("name", "Name", "min-w-0 flex-1")}
+            {sortButton("modified", "Geändert", "w-36 shrink-0")}
+            {sortButton("size", "Größe", "w-20 shrink-0 text-right justify-end")}
+            <span className="w-24 shrink-0" />
+          </div>
+        )}
+        <ul
+          data-selecting={selecting}
+          className={view === "grid" ? "grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 sm:p-4 md:grid-cols-4" : "flex flex-col gap-0.5 p-1.5 sm:p-2"}
+        >
+          {rendered.map((item) => (
+            <FileEntry
+              key={item.path}
+              item={item}
+              view={view}
+              selected={selected.has(item.path)}
+              dragging={!!dragging?.includes(item.path)}
+              dropTarget={dropTarget === item.path}
+              thumbnails={thumbnails}
+              videoThumbnails={videoThumbnails}
+              {...handlers}
+            />
+          ))}
+        </ul>
+        {visible.length > renderLimit && (
+          <div className="flex justify-center border-t border-line p-3">
+            <button type="button" onClick={() => setRenderLimit((l) => l + RENDER_LIMIT)} className="btn btn-secondary btn-sm">
+              Weitere anzeigen ({visible.length - renderLimit} von {visible.length} verbleibend)
+            </button>
+          </div>
+        )}
+      </>
     );
   }
 
@@ -318,7 +404,10 @@ export default function FileBrowser(props: FileBrowserProps) {
             <input
               type="search"
               value={filter}
-              onChange={(e) => setFilter(e.target.value)}
+              onChange={(e) => {
+                setFilter(e.target.value);
+                setRenderLimit(RENDER_LIMIT);
+              }}
               placeholder="In diesem Ordner filtern …"
               className="input pl-9"
               aria-label="Filter"
@@ -330,6 +419,7 @@ export default function FileBrowser(props: FileBrowserProps) {
               onChange={(e) => {
                 const [key, dir] = e.target.value.split("-");
                 props.onSortChange({ key: key as SortKey, descending: dir === "desc" });
+                setRenderLimit(RENDER_LIMIT);
               }}
               className="input w-auto"
               aria-label="Sortierung"
@@ -391,6 +481,10 @@ export default function FileBrowser(props: FileBrowserProps) {
                 <Icon name="folder-input" />
                 Verschieben
               </button>
+              <button type="button" onClick={() => setDialog({ type: "copy", paths: selectedPaths })} className="btn btn-secondary btn-sm">
+                <Icon name="copy" />
+                Kopieren
+              </button>
               <button type="button" onClick={() => setDialog({ type: "delete", paths: selectedPaths })} className="btn btn-danger-soft btn-sm">
                 <Icon name="trash" />
                 Löschen
@@ -443,6 +537,34 @@ export default function FileBrowser(props: FileBrowserProps) {
       {dialog?.type === "move" && (
         <MoveDialog paths={dialog.paths} startPath={path} onClose={() => setDialog(null)} onMove={(dest) => movePaths(dialog.paths, dest)} />
       )}
+      {dialog?.type === "copy" && (
+        <MoveDialog
+          paths={dialog.paths}
+          startPath={path}
+          mode="copy"
+          onClose={() => setDialog(null)}
+          onMove={(dest) => copyPaths(dialog.paths, dest)}
+        />
+      )}
+      {dialog?.type === "unzip" && (
+        <ConfirmDialog
+          title={`„${dialog.item.name}“ entpacken?`}
+          message={
+            <p>
+              Das Archiv wird in den Ordner <strong className="font-semibold text-fg">/{parentPath(dialog.item.path) || "Hauptordner"}</strong> entpackt.
+              Das ZIP-Archiv selbst bleibt erhalten.
+            </p>
+          }
+          confirmLabel="Entpacken"
+          onClose={() => setDialog(null)}
+          onConfirm={async () => {
+            const res = await apiPost<{ extracted: number }>("/api/unzip", { path: dialog.item.path, destination: parentPath(dialog.item.path) });
+            notify("success", `${res.extracted} ${res.extracted === 1 ? "Datei entpackt" : "Dateien entpackt"}`);
+            onChanged();
+          }}
+        />
+      )}
+      {dialog?.type === "share" && <ShareDialog item={dialog.item} onClose={() => setDialog(null)} />}
       {dialog?.type === "delete" && (
         <ConfirmDialog
           title="In den Papierkorb verschieben?"
@@ -476,6 +598,7 @@ export default function FileBrowser(props: FileBrowserProps) {
           index={dialog.index}
           onIndexChange={(index) => setDialog({ type: "preview", index })}
           onClose={() => setDialog(null)}
+          onChanged={onChanged}
         />
       )}
     </section>

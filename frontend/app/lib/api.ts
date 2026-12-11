@@ -100,6 +100,16 @@ export interface UploadResult {
   path: string;
   name: string;
   renamed: boolean;
+  duplicate?: boolean;
+}
+
+/** SHA-256 einer Datei als Hex – für die Duplikat-Erkennung am Server.
+ *  Gibt null zurück, wenn zu groß oder kein Krypto-Modul verfügbar (dann ohne Hash). */
+export async function sha256Hex(file: File, maxBytes = 100 * 1024 * 1024): Promise<string | null> {
+  if (file.size > maxBytes || !crypto.subtle) return null;
+  const buffer = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Lädt eine Datei hoch. XMLHttpRequest statt fetch, weil nur so echter Fortschritt messbar ist. */
@@ -108,10 +118,13 @@ export function uploadFile(
   name: string,
   dir: string,
   onProgress: (loadedBytes: number) => void,
+  hash?: string | null,
 ): Promise<UploadResult> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/api/upload?${new URLSearchParams({ dir, name })}`);
+    const params: Record<string, string> = { dir, name };
+    if (hash) params.hash = hash;
+    xhr.open("POST", `/api/upload?${new URLSearchParams(params)}`);
     xhr.setRequestHeader("X-Familienserver", "1");
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (event) => onProgress(event.loaded);
@@ -135,4 +148,62 @@ export function uploadFile(
     xhr.onerror = () => reject(new ApiError("Verbindung zum Server unterbrochen", 0));
     xhr.send(file);
   });
+}
+
+// ------------------------------------------------------- Chunked Upload
+
+export interface UploadSession {
+  session: string;
+  chunk_size: number;
+  chunks: number;
+}
+
+/** Session für einen Chunked Upload anlegen (große Dateien). */
+export function createUploadSession(dir: string, name: string, size: number, hash?: string | null): Promise<UploadSession> {
+  return apiPost("/api/upload/session", { dir, name, size, hash: hash ?? undefined });
+}
+
+/** Einen Chunk senden – idempotent, darf bei Netzwerkfehler erneut gesendet werden. */
+export function uploadChunk(
+  session: string,
+  index: number,
+  blob: Blob,
+  onProgress: (loadedBytes: number) => void,
+): Promise<{ index: number; bytes: number }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/upload/chunk?${new URLSearchParams({ session, index: String(index) })}`);
+    xhr.setRequestHeader("X-Familienserver", "1");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (event) => onProgress(event.loaded);
+    xhr.onload = () => {
+      let data: unknown = null;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        // keine JSON-Antwort
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data as { index: number; bytes: number });
+      } else {
+        try {
+          handleFailure(xhr.status, data);
+        } catch (error) {
+          reject(error);
+        }
+      }
+    };
+    xhr.onerror = () => reject(new ApiError("Verbindung zum Server unterbrochen", 0));
+    xhr.send(blob);
+  });
+}
+
+/** Alle Chunks zusammensetzen lassen – verifiziert Größe/Prüfsumme serverseitig. */
+export function completeUpload(session: string): Promise<UploadResult> {
+  return apiPost("/api/upload/complete", { session });
+}
+
+/** Session verwerfen (Abbruch). */
+export function abortUpload(session: string): Promise<void> {
+  return apiPost("/api/upload/abort", { session }).then(() => undefined);
 }

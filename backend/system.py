@@ -10,6 +10,8 @@ import threading
 import time
 from pathlib import Path
 
+from .platform_info import detect
+
 _cpu_lock = threading.Lock()
 _last_cpu_sample: tuple[float, float, float] | None = None  # (idle, total, zeitpunkt)
 
@@ -79,10 +81,55 @@ def cpu_temperature() -> float | None:
         return None
 
 
+def uptime() -> float | None:
+    """Laufzeit des Systems in Sekunden."""
+    try:
+        with open("/proc/uptime", encoding="ascii") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+_net_lock = threading.Lock()
+_last_net_sample: tuple[int, int, float] | None = None  # (rx, tx, zeitpunkt)
+
+
+def network() -> dict | None:
+    """Netzwerkzähler gesamt und Rate seit der letzten Abfrage (Bytes/s)."""
+    global _last_net_sample
+    try:
+        rx = tx = 0
+        with open("/proc/net/dev", encoding="ascii") as f:
+            for line in f.readlines()[2:]:
+                fields = line.split()
+                rx += int(fields[1])
+                tx += int(fields[9])
+        with _net_lock:
+            now = time.monotonic()
+            last = _last_net_sample
+            _last_net_sample = (rx, tx, now)
+            if last is None or now - last[2] > 60:
+                return {"rx": rx, "tx": tx, "rx_rate": None, "tx_rate": None}
+            dt = now - last[2]
+            if dt <= 0:
+                return {"rx": rx, "tx": tx, "rx_rate": None, "tx_rate": None}
+            return {
+                "rx": rx,
+                "tx": tx,
+                "rx_rate": round((rx - last[0]) / dt),
+                "tx_rate": round((tx - last[1]) / dt),
+            }
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def system_info(data_dir: Path) -> dict:
     return {
         "cpu": cpu_percent(),
         "cpu_temp": cpu_temperature(),
         "memory": memory(),
         "disk": disk(data_dir),
+        "uptime": uptime(),
+        "network": network(),
+        "platform": detect(),
     }

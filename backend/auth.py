@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 import threading
 import time
 from collections import defaultdict, deque
@@ -18,10 +19,20 @@ from flask import current_app, request, session
 
 CSRF_HEADER = "X-Familienserver"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-PUBLIC_ENDPOINTS = {"api.health", "api.session_info", "api.login", "api.logout"}
+PUBLIC_ENDPOINTS = {"api.health", "api.session_info", "api.login", "api.logout", "share.file"}
 
 MAX_FAILURES = 10
 FAILURE_WINDOW = 15 * 60
+
+# Format: pbkdf2_sha256$<iterationen>$<salt_hex>$<hash_hex> – nur stdlib, kein Zusatzpaket.
+PBKDF2_ITERATIONS = 600_000
+
+
+def hash_password(password: str) -> str:
+    """Passwort als PBKDF2-Hash – so liegt das Passwort nicht im Klartext in der .env."""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${digest.hex()}"
 
 
 class LoginLimiter:
@@ -49,11 +60,16 @@ class LoginLimiter:
             self._failures.pop(key, None)
 
 
+def _material() -> str:
+    """Klartext-Passwort (alte Installationen) oder Hash – dient als Sitzungs-Fingerprint."""
+    settings = current_app.extensions["familienserver"].settings
+    return settings.password_hash or settings.password
+
+
 def _fingerprint() -> str:
     """Ändert sich das Passwort, werden alle bestehenden Sitzungen ungültig."""
     key = current_app.config["SECRET_KEY"].encode()
-    password = current_app.extensions["familienserver"].settings.password.encode()
-    return hmac.new(key, password, hashlib.sha256).hexdigest()
+    return hmac.new(key, _material().encode(), hashlib.sha256).hexdigest()
 
 
 def is_authenticated() -> bool:
@@ -62,14 +78,26 @@ def is_authenticated() -> bool:
 
 
 def check_password(candidate: str) -> bool:
-    expected = current_app.extensions["familienserver"].settings.password
-    return hmac.compare_digest(candidate.encode(), expected.encode())
+    settings = current_app.extensions["familienserver"].settings
+    if settings.password_hash:
+        try:
+            algo, iterations, salt, expected = settings.password_hash.split("$")
+            if algo != "pbkdf2_sha256":
+                return False
+            digest = hashlib.pbkdf2_hmac(
+                "sha256", candidate.encode(), bytes.fromhex(salt), int(iterations)
+            )
+            return hmac.compare_digest(digest.hex(), expected)
+        except (ValueError, TypeError):
+            return False
+    return hmac.compare_digest(candidate.encode(), settings.password.encode())
 
 
 def log_in() -> None:
     session.clear()
     session.permanent = True
     session["auth"] = _fingerprint()
+    session["login_at"] = int(time.time())
 
 
 def log_out() -> None:

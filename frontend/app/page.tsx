@@ -28,6 +28,13 @@ function App({ session }: { session: SessionInfo }) {
   const reload = useCallback(() => setReloadToken((t) => t + 1), []);
   const uploader = useUploader(session.max_upload_bytes, reload, notify);
 
+  // Sitzung abgelaufen (z. B. Passwort wurde geändert) → erklärender Hinweis
+  useEffect(() => {
+    const onUnauthorized = () => notify("info", "Die Sitzung ist abgelaufen – bitte erneut anmelden.");
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, [notify]);
+
   useEffect(() => {
     let cancelled = false;
     apiGet<Listing>("/api/files", { path })
@@ -60,6 +67,7 @@ function App({ session }: { session: SessionInfo }) {
         items={current ? current.items : null}
         error={current?.error ?? null}
         thumbnails={session.thumbnails}
+        videoThumbnails={session.video_thumbnails}
         trashDays={session.trash_days}
         view={view}
         onViewChange={setView}
@@ -156,7 +164,7 @@ export default function Home() {
 
   return (
     <ToastProvider>
-      <AppHeader onLogout={session?.authenticated ? logout : undefined} />
+      <AppHeader onLogout={session?.authenticated ? logout : undefined} loginAt={session?.login_at ?? null} />
       <main className="mx-auto w-full max-w-5xl px-4 py-5 sm:px-6 sm:py-8">{body}</main>
     </ToastProvider>
   );

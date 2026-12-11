@@ -22,8 +22,16 @@ def test_legacy_uploads_folder_in_export_is_not_served(app, client):
 
 def test_system_info(client):
     info = client.get("/api/system").json
-    assert set(info) == {"cpu", "cpu_temp", "memory", "disk"}
+    assert set(info) == {"cpu", "cpu_temp", "memory", "disk", "uptime", "network", "platform"}
     assert info["disk"]["total"] > 0
+    assert set(info["network"]) == {"rx", "tx", "rx_rate", "tx_rate"}
+
+
+def test_session_has_login_timestamp(client):
+    info = client.get("/api/session").json
+    assert info["authenticated"] is True
+    assert isinstance(info["login_at"], int)
+    assert "video_thumbnails" in info
 
 
 def test_internal_folder_is_recreated(app, client, data):

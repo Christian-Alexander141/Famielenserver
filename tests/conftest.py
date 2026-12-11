@@ -17,6 +17,7 @@ def app(tmp_path):
     return create_app({
         "data_dir": tmp_path / "data",
         "password": PASSWORD,
+        "password_hash": "",  # echte .env (Docker-Hash) soll in Tests nicht mitspielen
         "secret_key": "test-secret",
         "frontend_dir": frontend,
         "log_dir": tmp_path / "logs",

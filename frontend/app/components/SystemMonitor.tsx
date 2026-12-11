@@ -11,6 +11,9 @@ interface SystemInfo {
   cpu_temp: number | null;
   memory: { total: number; used: number; percent: number } | null;
   disk: { total: number; used: number; free: number; percent: number } | null;
+  uptime: number | null;
+  network: { rx: number; tx: number; rx_rate: number | null; tx_rate: number | null } | null;
+  platform: { kind: string; label: string; machine: string; model: string | null; low_resource: boolean } | null;
 }
 
 type Level = "ok" | "warning" | "critical";
@@ -95,6 +98,17 @@ function Tile({ icon, name, value, lv, percent, detail, alwaysBadge, wide }: Til
 
 const pct = (value: number) => `${value.toLocaleString("de-DE", { maximumFractionDigits: 0 })} %`;
 
+function formatUptime(seconds: number): string {
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (d > 0) return `${d} T. ${h} Std.`;
+  if (h > 0) return `${h} Std. ${m} Min.`;
+  return `${m} Min.`;
+}
+
+const rate = (value: number | null) => (value === null ? null : `${formatSize(value)}/s`);
+
 export default function SystemMonitor() {
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [offline, setOffline] = useState(false);
@@ -128,8 +142,16 @@ export default function SystemMonitor() {
     return offline ? <ErrorText>Server nicht erreichbar – keine Daten.</ErrorText> : <Loading className="py-4">Lade Systemdaten …</Loading>;
   }
 
-  const { cpu, memory, disk, cpu_temp: temp } = info;
+  const { cpu, memory, disk, cpu_temp: temp, uptime, network, platform } = info;
   const tiles: TileProps[] = [
+    {
+      icon: "server",
+      name: "Gerät",
+      value: platform ? (platform.model ?? platform.label) : null,
+      detail: platform
+        ? `${platform.machine}${platform.low_resource ? " · ressourcenschonender Modus (1 Worker, 4-MB-Chunks)" : ""}`
+        : undefined,
+    },
     { icon: "cpu", name: "CPU", value: cpu === null ? null : pct(cpu), percent: cpu ?? undefined, lv: cpu === null ? undefined : level(cpu, 80, 95) },
     {
       icon: "memory",
@@ -156,6 +178,17 @@ export default function SystemMonitor() {
       lv: level(temp, 70, 80),
       alwaysBadge: true,
       detail: "Warnung ab 70 °C",
+    });
+  }
+  if (uptime !== null) {
+    tiles.push({ icon: "clock", name: "Laufzeit", value: formatUptime(uptime), detail: "seit dem letzten Neustart des Servers" });
+  }
+  if (network) {
+    tiles.push({
+      icon: "wifi",
+      name: "Netzwerk",
+      value: network.rx_rate === null || network.tx_rate === null ? null : `↓ ${rate(network.rx_rate)} · ↑ ${rate(network.tx_rate)}`,
+      detail: network.rx_rate === null ? "Rate ab der nächsten Messung" : `gesamt ↓ ${formatSize(network.rx)} · ↑ ${formatSize(network.tx)}`,
     });
   }
 

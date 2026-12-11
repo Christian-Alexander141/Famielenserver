@@ -7,6 +7,7 @@ import { apiPost, errorMessage } from "../lib/api";
 
 export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -33,16 +34,27 @@ export default function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
       <label htmlFor="password" className="mt-6 block text-sm font-medium">
         Passwort
       </label>
-      <input
-        id="password"
-        type="password"
-        value={password}
-        onChange={(e) => setPassword(e.target.value)}
-        className="input mt-1.5"
-        autoComplete="current-password"
-        aria-invalid={!!error}
-        autoFocus
-      />
+      <div className="relative mt-1.5">
+        <input
+          id="password"
+          type={showPassword ? "text" : "password"}
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          className="input pr-11"
+          autoComplete="current-password"
+          aria-invalid={!!error}
+          autoFocus
+        />
+        <button
+          type="button"
+          onClick={() => setShowPassword((v) => !v)}
+          className="icon-btn absolute right-1 top-1/2 size-8 -translate-y-1/2"
+          aria-label={showPassword ? "Passwort verbergen" : "Passwort anzeigen"}
+          title={showPassword ? "Passwort verbergen" : "Passwort anzeigen"}
+        >
+          <Icon name={showPassword ? "eye-off" : "eye"} />
+        </button>
+      </div>
       {error && <ErrorText className="mt-3">{error}</ErrorText>}
       <button type="submit" className="btn btn-primary mt-5 w-full" disabled={busy || !password}>
         {busy && <span className="spinner size-4" />}

@@ -1,6 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
+
+/** Aktuelle Zeit, die sich minütlich aktualisiert (für Restzeit-Anzeige im Papierkorb). */
+function useNow(intervalMs = 60_000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+}
 import FileIcon from "./files/FileIcon";
 import ConfirmDialog from "./ui/ConfirmDialog";
 import Icon from "./ui/Icon";
@@ -28,18 +38,19 @@ type Confirm = { type: "delete"; item: TrashItem } | { type: "empty" } | null;
 
 export default function Trash({ refreshToken, onRestored }: TrashProps) {
   const notify = useToast();
-  const [data, setData] = useState<{ items: TrashItem[]; days: number; error?: string } | null>(null);
+  const now = useNow();
+  const [data, setData] = useState<{ items: TrashItem[]; days: number; totalSize: number; error?: string } | null>(null);
   const [localToken, setLocalToken] = useState(0);
   const [confirm, setConfirm] = useState<Confirm>(null);
 
   useEffect(() => {
     let cancelled = false;
-    apiGet<{ items: TrashItem[]; retention_days: number }>("/api/trash")
+    apiGet<{ items: TrashItem[]; retention_days: number; total_size: number }>("/api/trash")
       .then((res) => {
-        if (!cancelled) setData({ items: res.items, days: res.retention_days });
+        if (!cancelled) setData({ items: res.items, days: res.retention_days, totalSize: res.total_size });
       })
       .catch((err) => {
-        if (!cancelled) setData({ items: [], days: 0, error: errorMessage(err) });
+        if (!cancelled) setData({ items: [], days: 0, totalSize: 0, error: errorMessage(err) });
       });
     return () => {
       cancelled = true;
@@ -69,6 +80,9 @@ export default function Trash({ refreshToken, onRestored }: TrashProps) {
         {data.days > 0
           ? `Gelöschte Dateien bleiben ${data.days} Tage im Papierkorb und werden danach automatisch entfernt.`
           : "Gelöschte Dateien bleiben im Papierkorb, bis er geleert wird."}
+        {data.totalSize > 0 && (
+          <span className="ml-auto shrink-0 tabular-nums text-subtle">belegt {formatSize(data.totalSize)}</span>
+        )}
       </p>
       {data.items.length === 0 ? (
         <EmptyState icon="trash" title="Der Papierkorb ist leer" />
@@ -82,6 +96,12 @@ export default function Trash({ refreshToken, onRestored }: TrashProps) {
                   <p className="truncate text-sm font-medium">{item.name}</p>
                   <p className="truncate text-xs text-subtle">
                     aus /{parentPath(item.original_path)} · {formatSize(item.size)} · gelöscht {formatDate(item.deleted_at)}
+                    {data.days > 0 && (
+                      <span className="inline-flex items-center gap-1">
+                        {" "}· <Icon name="clock" className="size-3" /> entfernt in{" "}
+                        {Math.max(0, Math.ceil((item.deleted_at + data.days * 86400 - now / 1000) / 86400))} T.
+                      </span>
+                    )}
                   </p>
                 </div>
                 <div className="flex basis-full gap-1.5 pl-[3.25rem] sm:basis-auto sm:pl-0">

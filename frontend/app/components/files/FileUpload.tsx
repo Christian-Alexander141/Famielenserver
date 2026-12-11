@@ -14,18 +14,27 @@ export default function FileUpload({ uploader, currentPath }: FileUploadProps) {
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [heicHint, setHeicHint] = useState(false);
   const { state } = uploader;
   const target = currentPath ? currentPath.split("/").pop() : "Hauptordner";
+  // Safari auf iOS unterstützt die Ordner-Auswahl nicht überall
+  const supportsFolderPick = typeof document !== "undefined" && "webkitdirectory" in document.createElement("input");
+
+  const checkHeic = (entries: { name: string }[]) => {
+    setHeicHint(entries.some((e) => /\.(heic|heif)$/i.test(e.name)));
+  };
 
   const onPicked = (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
     if (files && files.length > 0) {
-      uploader.upload(entriesFromFileList(files), currentPath);
+      const entries = entriesFromFileList(files);
+      checkHeic(entries);
+      uploader.upload(entries, currentPath);
     }
     event.target.value = "";
   };
 
-  const percent = state && state.bytesTotal > 0 ? Math.round((state.bytesDone / state.bytesTotal) * 100) : 0;
+  const percent = state && state.bytesTotal > 0 ? Math.min(100, Math.round((state.bytesDone / state.bytesTotal) * 100)) : 0;
   const hasErrors = !!state && state.failed.length > 0;
 
   return (
@@ -43,7 +52,9 @@ export default function FileUpload({ uploader, currentPath }: FileUploadProps) {
         if (!isExternalFileDrag(e)) return;
         e.preventDefault();
         setDragOver(false);
-        uploader.upload(await entriesFromDataTransfer(e.dataTransfer), currentPath);
+        const entries = await entriesFromDataTransfer(e.dataTransfer);
+        checkHeic(entries);
+        uploader.upload(entries, currentPath);
       }}
       className={`card transition-colors ${dragOver ? "border-accent bg-accent/5 ring-2 ring-accent" : ""}`}
     >
@@ -71,7 +82,13 @@ export default function FileUpload({ uploader, currentPath }: FileUploadProps) {
             <Icon name="upload" />
             Dateien auswählen
           </button>
-          <button type="button" onClick={() => folderInput.current?.click()} className="btn btn-secondary" disabled={state?.running}>
+          <button
+            type="button"
+            onClick={() => folderInput.current?.click()}
+            className="btn btn-secondary"
+            disabled={state?.running || !supportsFolderPick}
+            title={supportsFolderPick ? undefined : "Dieser Browser unterstützt keine Ordner-Auswahl – bitte einzelne Dateien wählen oder einen Ordner per Drag & Drop ziehen."}
+          >
             <Icon name="folder" />
             Ordner auswählen
           </button>
@@ -86,6 +103,13 @@ export default function FileUpload({ uploader, currentPath }: FileUploadProps) {
           {...{ webkitdirectory: "", directory: "" }}
         />
       </div>
+
+      {heicHint && !state?.running && (
+        <p className="flex items-start gap-2 border-t border-line px-4 py-2.5 text-xs text-muted sm:px-5">
+          <Icon name="info" className="mt-px size-3.5 shrink-0 text-subtle" />
+          HEIC-Bilder (iPhone) werden ohne Vorschaubild gespeichert und lassen sich nicht in der Vorschau öffnen.
+        </p>
+      )}
 
       {state && (
         <div className="border-t border-line px-4 py-3.5 text-sm sm:px-5">
@@ -127,6 +151,16 @@ export default function FileUpload({ uploader, currentPath }: FileUploadProps) {
               <ul className="mt-1 list-inside list-disc text-xs">
                 {state.renamed.map((r) => (
                   <li key={r}>{r}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {state.duplicates.length > 0 && (
+            <details className="mt-2 text-muted">
+              <summary className="text-xs">{state.duplicates.length} Datei(en) waren schon vorhanden und wurden übersprungen</summary>
+              <ul className="mt-1 list-inside list-disc text-xs">
+                {state.duplicates.map((d) => (
+                  <li key={d}>{d}</li>
                 ))}
               </ul>
             </details>

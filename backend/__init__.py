@@ -23,7 +23,7 @@ from werkzeug.security import safe_join
 from .auth import LoginLimiter
 from .config import REPO_ROOT, Settings, migrate_legacy_uploads
 from .storage import Storage, StorageError
-from .thumbnails import ThumbnailError
+from .thumbnails import ThumbnailError, set_video_thumbnails
 
 log = logging.getLogger("familienserver")
 
@@ -94,18 +94,28 @@ def create_app(overrides: dict | None = None) -> Flask:
 
     settings = Settings.from_env(overrides)
     _setup_logging(settings.log_dir)
-    if not settings.password:
+    if not settings.password and not settings.password_hash:
         raise SystemExit(
             "Kein Passwort gesetzt.\n"
             "Bitte FAMILIENSERVER_PASSWORD in der Datei .env im Projektordner eintragen,\n"
             "z. B.:  echo 'FAMILIENSERVER_PASSWORD=MeinFamilienPasswort' > .env\n"
             "(./start.sh fragt beim ersten Start automatisch danach.)"
         )
-    if len(settings.password) < 8:
+    if settings.password and len(settings.password) < 8:
         log.warning("Das Passwort ist kürzer als 8 Zeichen – bitte ein längeres wählen.")
 
     migrate_legacy_uploads(settings.data_dir)
     storage = Storage(settings.data_dir, trash_days=settings.trash_days)
+
+    plat = settings.platform
+    set_video_thumbnails(settings.video_thumbnails, plat.get("low_resource", False))
+    log.info(
+        "Plattform: %s (%s)%s – Video-Vorschaubilder: %s",
+        plat.get("label", "?"),
+        plat.get("machine", "?"),
+        f", {plat['model']}" if plat.get("model") else "",
+        "an" if settings.video_thumbnails == "1" or (settings.video_thumbnails == "auto" and not plat.get("low_resource")) else "aus/auto",
+    )
 
     app = Flask(__name__, static_folder=None)
     app.config.update(
@@ -125,8 +135,10 @@ def create_app(overrides: dict | None = None) -> Flask:
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=n, x_proto=n, x_host=n)  # type: ignore[method-assign]
 
     from .api import bp
+    from .share import bp as share_bp
 
     app.register_blueprint(bp)
+    app.register_blueprint(share_bp)
     _register_errors(app)
     _register_frontend(app, settings.frontend_dir)
     _register_headers(app)

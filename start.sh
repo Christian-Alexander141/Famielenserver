@@ -60,7 +60,18 @@ setup_venv() {
 # ------------------------------------------------------------------ Passwort
 
 has_password() {
-  [ -f .env ] && grep -Eq '^FAMILIENSERVER_PASSWORD=.+' .env
+  [ -f .env ] && { grep -Eq '^FAMILIENSERVER_PASSWORD=.+' .env || grep -Eq '^FAMILIENSERVER_PASSWORD_HASH=.+' .env; }
+}
+
+# Passwort als PBKDF2-Hash (nur stdlib) – das Passwort liegt nicht im Klartext in der .env
+password_hash() {
+  printf '%s' "$1" | python3 -c '
+import hashlib, secrets, sys
+pw = sys.stdin.buffer.read()
+salt = secrets.token_hex(16)
+digest = hashlib.pbkdf2_hmac("sha256", pw, bytes.fromhex(salt), 600_000)
+print(f"pbkdf2_sha256$600000${salt}${digest.hex()}")
+'
 }
 
 ask_password() {
@@ -73,16 +84,20 @@ ask_password() {
     if [[ "$pw1" == *$'\n'* || "$pw1" == *"'"* ]]; then echo "Bitte keine Zeilenumbrüche oder Apostrophe verwenden."; continue; fi
     break
   done
+  check_python
+  local hash
+  hash="$(password_hash "$pw1")"
   umask 077
   touch .env
-  # alte Zeile entfernen, neue anhängen (in Apostrophen, damit Sonderzeichen erhalten bleiben)
+  # alte Zeilen entfernen, neue anhängen (in Apostrophen, damit Sonderzeichen erhalten bleiben)
   local tmp
   tmp="$(mktemp)"
-  grep -v '^FAMILIENSERVER_PASSWORD=' .env > "$tmp" || true
-  printf "FAMILIENSERVER_PASSWORD='%s'\n" "$pw1" >> "$tmp"
+  grep -v -e '^FAMILIENSERVER_PASSWORD=' -e '^FAMILIENSERVER_PASSWORD_HASH=' .env > "$tmp" || true
+  printf "FAMILIENSERVER_PASSWORD_HASH='%s'\n" "$hash" >> "$tmp"
   mv "$tmp" .env
   chmod 600 .env
-  info "Passwort gespeichert in .env (nur für dich lesbar). Bestehende Anmeldungen sind jetzt ungültig."
+  info "Passwort als Hash in .env gespeichert (nur für dich lesbar)."
+  info "Bestehende Anmeldungen werden ungültig – falls der Server läuft, danach neu starten (sudo systemctl restart familienserver)."
 }
 
 ensure_password() {
@@ -137,6 +152,35 @@ cleanup_old_frontend_dir() {
 
 # ------------------------------------------------------------------- Aktionen
 
+# Plattform erkennen (x86 vs. Raspberry Pi/ARM) – davon hängen die gunicorn-Voreinstellungen ab.
+# Gleiche Logik wie backend/platform_info.py.
+detect_platform() {
+  local machine model=""
+  machine="$(uname -m)"
+  [ -r /proc/device-tree/model ] && model="$(tr -d '\0' < /proc/device-tree/model)"
+  if echo "$model" | grep -qi "raspberry pi"; then
+    PLATFORM="raspberry-pi"; PLATFORM_LABEL="Raspberry Pi (${model})"
+  elif echo "$machine" | grep -qE '^(arm|aarch)'; then
+    PLATFORM="arm"; PLATFORM_LABEL="ARM (${machine})"
+  else
+    PLATFORM="x86"; PLATFORM_LABEL="x86/AMD64 (${machine})"
+  fi
+}
+
+# Pi 3B (1 GB RAM): 1 Worker × 8 Threads. x86/Notebook: 2 Worker × 4 Threads.
+# Per FAMILIENSERVER_WORKERS / FAMILIENSERVER_THREADS in der .env überschreibbar.
+platform_defaults() {
+  detect_platform
+  case "$PLATFORM" in
+    raspberry-pi|arm)
+      WORKERS="$(env_value FAMILIENSERVER_WORKERS)"; WORKERS="${WORKERS:-1}"
+      THREADS="$(env_value FAMILIENSERVER_THREADS)"; THREADS="${THREADS:-8}" ;;
+    *)
+      WORKERS="$(env_value FAMILIENSERVER_WORKERS)"; WORKERS="${WORKERS:-2}"
+      THREADS="$(env_value FAMILIENSERVER_THREADS)"; THREADS="${THREADS:-4}" ;;
+  esac
+}
+
 lan_address() {
   hostname -I 2>/dev/null | awk '{print $1}'
 }
@@ -145,17 +189,19 @@ start_server() {
   setup_venv
   ensure_password
   ensure_frontend
+  platform_defaults
   local ip
   ip="$(lan_address)"
   echo
   echo "✅ Familienserver läuft:"
   echo "   Auf diesem Gerät:  http://localhost:$PORT"
   [ -n "$ip" ] && echo "   Im Heimnetz:       http://$ip:$PORT"
+  echo "   Plattform:         $PLATFORM_LABEL (gunicorn: $WORKERS Worker × $THREADS Threads)"
   echo "   Protokolle:        $LOG_DIR/"
   echo "   Beenden mit STRG+C"
   echo
   mkdir -p "$LOG_DIR"
-  exec "$VENV/bin/gunicorn" --workers 1 --threads 8 --bind "0.0.0.0:$PORT" \
+  exec "$VENV/bin/gunicorn" --workers "$WORKERS" --threads "$THREADS" --bind "0.0.0.0:$PORT" \
     --error-logfile "$LOG_DIR/gunicorn.log" "backend:create_app()"
 }
 
@@ -183,29 +229,48 @@ install_service() {
   setup_venv
   ensure_password
   ensure_frontend
+  platform_defaults
   command -v systemctl >/dev/null || fail "systemd wurde nicht gefunden."
   local unit=/etc/systemd/system/familienserver.service
   info "Richte den Dienst $unit ein (dafür wird sudo benötigt) …"
+  info "Plattform: $PLATFORM_LABEL → gunicorn mit $WORKERS Worker × $THREADS Threads"
   sudo tee "$unit" >/dev/null <<EOF
 [Unit]
 Description=Familienserver
 After=network-online.target local-fs.target
 Wants=network-online.target
+# Schutz gegen Endlosschleifen, z. B. wenn der Port belegt ist
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 User=$(id -un)
 WorkingDirectory=$ROOT
 ExecStartPre=/bin/mkdir -p $LOG_DIR
-ExecStart=$VENV/bin/gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT --error-logfile $LOG_DIR/gunicorn.log "backend:create_app()"
+ExecStart=$VENV/bin/gunicorn --workers $WORKERS --threads $THREADS --bind 0.0.0.0:$PORT --error-logfile $LOG_DIR/gunicorn.log "backend:create_app()"
 Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
+  # gunicorn.log wächst sonst ungebremst – logrotate sorgt für begrenzte, komprimierte Archive
+  sudo tee /etc/logrotate.d/familienserver >/dev/null <<EOF
+$LOG_DIR/gunicorn.log {
+  weekly
+  rotate 4
+  missingok
+  notifempty
+  compress
+  delaycompress
+  postrotate
+    systemctl kill -s USR1 familienserver.service >/dev/null 2>&1 || true
+  endscript
+}
+EOF
   sudo systemctl daemon-reload
   sudo systemctl enable --now familienserver
-  info "Fertig. Status: sudo systemctl status familienserver · Protokolle: $LOG_DIR/"
+  info "Fertig. Status: sudo systemctl status familienserver · Protokolle: $LOG_DIR/ (gunicorn.log wird wöchentlich rotiert)"
 }
 
 menu() {

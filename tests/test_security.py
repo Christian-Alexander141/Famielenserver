@@ -71,3 +71,73 @@ def test_html_is_never_served_inline(client):
     r = client.get("/api/download", query_string={"path": "seite.html", "inline": "1"})
     assert r.headers["Content-Disposition"].startswith("attachment")
     assert "sandbox" in r.headers["Content-Security-Policy"]
+
+
+def test_m4v_is_served_inline(client):
+    upload(client, "video.m4v", b"\x00\x00\x00\x18ftyp")
+    r = client.get("/api/download", query_string={"path": "video.m4v", "inline": "1"})
+    assert r.headers["Content-Disposition"].startswith("inline")
+
+
+def test_password_hash_login(tmp_path):
+    from backend import create_app
+    from backend.auth import hash_password
+
+    frontend = tmp_path / "out"
+    frontend.mkdir()
+    (frontend / "index.html").write_text("<title>t</title>")
+    app = create_app({
+        "data_dir": tmp_path / "data",
+        "password": "",
+        "password_hash": hash_password(PASSWORD),
+        "secret_key": "test-secret",
+        "frontend_dir": frontend,
+        "log_dir": tmp_path / "logs",
+    })
+    c = app.test_client()
+    assert c.post("/api/login", json={"password": "falsch"}, headers=H).status_code == 401
+    assert c.post("/api/login", json={"password": PASSWORD}, headers=H).status_code == 200
+    assert c.get("/api/files").status_code == 200
+
+
+def test_share_link_public_access_and_expiry(client, data):
+    upload(client, "geteilt.txt", b"freigegeben")
+    # Ohne Anmeldung kein Erstellen
+    anon = client.application.test_client()
+    assert anon.post("/api/share", json={"path": "geteilt.txt"}, headers=H).status_code == 401
+    r = client.post("/api/share", json={"path": "geteilt.txt", "days": 30}, headers=H)
+    assert r.status_code == 201
+    token = r.json["token"]
+    # Öffentlicher Zugriff ohne Anmeldung
+    r2 = anon.get(f"/s/{token}")
+    assert r2.status_code == 200 and r2.data == b"freigegeben"
+    # Unbekannter Token
+    assert anon.get("/s/ungueltig").status_code == 404
+    # Abgelaufen
+    import time
+
+    shares = client.get("/api/shares").json["items"]
+    assert len(shares) == 1 and shares[0]["token"] == token
+    storage = client.application.extensions["familienserver"].storage
+    data_shares = storage.load_shares()
+    data_shares[token]["expires"] = time.time() - 1
+    storage.save_shares(data_shares)
+    assert anon.get(f"/s/{token}").status_code == 410
+    # Löschen einer aktiven Freigabe (authentifiziert)
+    token2 = client.post("/api/share", json={"path": "geteilt.txt", "days": 7}, headers=H).json["token"]
+    assert client.post("/api/share/delete", json={"token": token2}, headers=H).status_code == 200
+    assert anon.get(f"/s/{token2}").status_code == 404
+
+
+def test_share_of_folder_streams_zip(client, data):
+    (data / "Fotos").mkdir()
+    (data / "Fotos" / "a.jpg").write_bytes(b"a")
+    token = client.post("/api/share", json={"path": "Fotos", "days": 0}, headers=H).json["token"]
+    anon = client.application.test_client()
+    r = anon.get(f"/s/{token}")
+    assert r.status_code == 200 and "Fotos.zip" in r.headers["Content-Disposition"]
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(r.data)) as zf:
+        assert "Fotos/a.jpg" in zf.namelist()
